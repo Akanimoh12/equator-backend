@@ -10,7 +10,7 @@ import {
 } from '@nestjs/websockets';
 import { Logger, UsePipes, ValidationPipe } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
-import { RfqService, RFQRecord } from './rfq.service';
+import { RfqError, RfqService, RFQRecord } from './rfq.service';
 import {
   CreateRfqDto,
   SubmitQuoteDto,
@@ -51,6 +51,18 @@ export const DESK_ROOM = 'role:desk';
 export function scopeRfqForViewer(rfq: RFQRecord, viewer?: string): RFQRecord {
   if (viewer && viewer === rfq.importerAddress) return rfq;
   return { ...rfq, quotes: rfq.quotes.filter((q) => viewer && q.deskAddress === viewer) };
+}
+
+/**
+ * Error ack for RFQ flows. Expected failures (`RfqError`) carry a stable `code`
+ * the client can branch on; anything else is reported generically so internal
+ * details (e.g. database errors) are not sent to the client.
+ */
+export function rfqErrorAck(error: unknown) {
+  if (error instanceof RfqError) {
+    return { status: 'ERROR' as const, code: error.code, message: error.message };
+  }
+  return { status: 'ERROR' as const, code: 'INTERNAL_ERROR', message: 'Internal server error' };
 }
 
 /**
@@ -151,7 +163,7 @@ export class RfqGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'SUCCESS', result: deskView };
     } catch (error) {
       this.logger.error('Failed to submit quote', error instanceof Error ? error.stack : error);
-      return { status: 'ERROR', message: (error as Error).message };
+      return rfqErrorAck(error);
     }
   }
 
@@ -161,6 +173,8 @@ export class RfqGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody() payload: AcceptQuoteDto,
   ) {
     try {
+      // Trust only the identity bound to this socket (handshake / `authenticate`),
+      // never an address in the payload. Still client-asserted until issue #1.
       const callerAddress = client?.data?.walletAddress as string | undefined;
       const result = await this.rfqService.acceptQuote(
         payload.rfqId,
@@ -181,7 +195,7 @@ export class RfqGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return { status: 'SUCCESS', result };
     } catch (error) {
       this.logger.error('Failed to accept quote', error instanceof Error ? error.stack : error);
-      return { status: 'ERROR', message: (error as Error).message };
+      return rfqErrorAck(error);
     }
   }
 

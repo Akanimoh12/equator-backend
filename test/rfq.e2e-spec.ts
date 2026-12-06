@@ -13,6 +13,8 @@ describe('RFQ Gateway E2E Flow (Scoped WebSocket Privacy)', () => {
   let desk1Socket: ClientSocket;
   let desk2Socket: ClientSocket;
   let eavesdropperSocket: ClientSocket;
+  let createdRfqIdForRace: string;
+  let competingQuoteId: string;
 
   const importerAddress = 'GA_IMPORTER_E2E_TEST';
   const desk1Address = 'GB_DESK_ONE_E2E_TEST';
@@ -198,6 +200,27 @@ describe('RFQ Gateway E2E Flow (Scoped WebSocket Privacy)', () => {
     expect(eavesdropperReceived).toHaveLength(0);
   });
 
+  it('2b. Desk 2 submits a competing quote on the same RFQ', async () => {
+    const response = await emitAck(
+      desk2Socket,
+      'submit_quote',
+      quote(createdRfqId, desk2Address, '1549.0000'),
+    );
+    expect(response.status).toBe('SUCCESS');
+    competingQuoteId = response.result.quote.id;
+  });
+
+  const emitAck = (socket: ClientSocket, event: string, payload: object): Promise<any> =>
+    new Promise((resolve) => socket.emit(event, payload, resolve));
+
+  const quote = (rfqId: string, deskAddress: string, strikeRate: string) => ({
+    rfqId,
+    deskAddress,
+    strikeRate,
+    premiumPercent: '1.50',
+    deskMarginUsd: '8000.00',
+  });
+
   it('3. Importer accepts quote -> contract_matched sent ONLY to counterparties (Importer & Desk 1)', async () => {
     const importerReceived: any[] = [];
     const desk1Received: any[] = [];
@@ -229,6 +252,72 @@ describe('RFQ Gateway E2E Flow (Scoped WebSocket Privacy)', () => {
     expect(desk1Received).toHaveLength(1);
     expect(desk2Received).toHaveLength(0);
     expect(eavesdropperReceived).toHaveLength(0);
+  });
+
+  it('3b. Losing quotes are REJECTED and the RFQ cannot be re-accepted or re-quoted', async () => {
+    const quotes = await prisma.quote.findMany({ where: { rfqId: createdRfqId } });
+    const statusById = Object.fromEntries(quotes.map((q) => [q.id, q.status]));
+    expect(statusById).toEqual({
+      [submittedQuoteId]: 'ACCEPTED',
+      [competingQuoteId]: 'REJECTED',
+    });
+
+    const reAccept = await emitAck(importerSocket, 'accept_quote', {
+      rfqId: createdRfqId,
+      quoteId: competingQuoteId,
+    });
+    expect(reAccept).toMatchObject({ status: 'ERROR', code: 'RFQ_NOT_ACCEPTABLE' });
+
+    const lateQuote = await emitAck(
+      desk2Socket,
+      'submit_quote',
+      quote(createdRfqId, desk2Address, '1548.0000'),
+    );
+    expect(lateQuote).toMatchObject({ status: 'ERROR', code: 'RFQ_NOT_QUOTABLE' });
+  });
+
+  it('3c. Only the RFQ owner can accept, and only one of two concurrent accepts wins', async () => {
+    const rfqRes = await emitAck(importerSocket, 'submit_rfq', {
+      importerAddress,
+      currencyPair: 'NGN/USD',
+      notionalUsd: '50000.00',
+      maturityDays: 30,
+    });
+    createdRfqIdForRace = rfqRes.rfq.id;
+
+    const q1 = await emitAck(
+      desk1Socket,
+      'submit_quote',
+      quote(createdRfqIdForRace, desk1Address, '1550.0000'),
+    );
+    const q2 = await emitAck(
+      desk2Socket,
+      'submit_quote',
+      quote(createdRfqIdForRace, desk2Address, '1551.0000'),
+    );
+
+    // A desk (or anyone else) cannot accept on the importer's behalf
+    const notOwner = await emitAck(eavesdropperSocket, 'accept_quote', {
+      rfqId: createdRfqIdForRace,
+      quoteId: q1.result.quote.id,
+    });
+    expect(notOwner).toMatchObject({ status: 'ERROR', code: 'NOT_RFQ_OWNER' });
+    expect(notOwner.result).toBeUndefined();
+
+    const results = await Promise.all([
+      emitAck(importerSocket, 'accept_quote', {
+        rfqId: createdRfqIdForRace,
+        quoteId: q1.result.quote.id,
+      }),
+      emitAck(importerSocket, 'accept_quote', {
+        rfqId: createdRfqIdForRace,
+        quoteId: q2.result.quote.id,
+      }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual(['ERROR', 'SUCCESS']);
+
+    const quotes = await prisma.quote.findMany({ where: { rfqId: createdRfqIdForRace } });
+    expect(quotes.map((q) => q.status).sort()).toEqual(['ACCEPTED', 'REJECTED']);
   });
 
   it('4. Importer signals escrow_created -> relayed ONLY to the two counterparties', async () => {

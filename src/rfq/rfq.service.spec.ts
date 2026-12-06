@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { RfqService, toQuoteRecord, toRfqRecord } from './rfq.service';
+import { RfqError, RfqService, toQuoteRecord, toRfqRecord } from './rfq.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { Prisma } from '@prisma/client';
 
@@ -54,16 +54,18 @@ describe('RfqService', () => {
       },
       rfq: {
         create: jest.fn(),
-        update: jest.fn(),
+        updateMany: jest.fn(),
         findUnique: jest.fn(),
+        findUniqueOrThrow: jest.fn(),
         findMany: jest.fn(),
       },
       quote: {
         create: jest.fn(),
-        update: jest.fn(),
-        findUnique: jest.fn(),
+        updateMany: jest.fn(),
       },
     };
+    // Interactive transactions run the callback against the same mocked client
+    prisma.$transaction = jest.fn((fn: (tx: unknown) => unknown) => fn(prisma));
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [RfqService, { provide: PrismaService, useValue: prisma }],
@@ -129,40 +131,62 @@ describe('RfqService', () => {
   });
 
   describe('submitQuote', () => {
-    it('throws an error if RFQ is not found', async () => {
+    const payload = {
+      rfqId: mockRfq.id,
+      deskAddress: 'G_DESK_999',
+      strikeRate: '1550.2500',
+      premiumPercent: '2.50',
+      deskMarginUsd: '15000.00',
+    };
+
+    it('throws RFQ_NOT_FOUND if RFQ is not found', async () => {
       prisma.rfq.findUnique.mockResolvedValue(null);
 
-      await expect(
-        service.submitQuote({
-          rfqId: 'non-existent',
-          deskAddress: 'G_DESK_999',
-          strikeRate: '1550.2500',
-          premiumPercent: '2.50',
-          deskMarginUsd: '15000.00',
-        }),
-      ).rejects.toThrow('RFQ non-existent not found');
+      const err = await service.submitQuote({ ...payload, rfqId: 'non-existent' }).catch((e) => e);
+      expect(err).toBeInstanceOf(RfqError);
+      expect(err.code).toBe('RFQ_NOT_FOUND');
+      expect(err.message).toBe('RFQ non-existent not found');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
-    it('creates quote with PENDING status and transitions RFQ to QUOTED', async () => {
+    it.each(['ACCEPTED', 'EXPIRED'])('rejects quotes on a %s RFQ', async (status) => {
+      prisma.rfq.findUnique.mockResolvedValue({ ...mockRfq, status });
+
+      await expect(service.submitQuote(payload)).rejects.toMatchObject({
+        code: 'RFQ_NOT_QUOTABLE',
+      });
+      expect(prisma.quote.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects if the RFQ was accepted between the read and the conditional update', async () => {
+      prisma.rfq.findUnique.mockResolvedValue({ ...mockRfq, status: 'QUOTED' });
+      prisma.user.upsert.mockResolvedValue(mockDesk);
+      prisma.rfq.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.submitQuote(payload)).rejects.toMatchObject({
+        code: 'RFQ_NOT_QUOTABLE',
+      });
+      expect(prisma.quote.create).not.toHaveBeenCalled();
+    });
+
+    it('creates quote with PENDING status and transitions RFQ to QUOTED in one transaction', async () => {
       prisma.rfq.findUnique.mockResolvedValue(mockRfq);
       prisma.user.upsert.mockResolvedValue(mockDesk);
+      prisma.rfq.updateMany.mockResolvedValue({ count: 1 });
       prisma.quote.create.mockResolvedValue(mockQuote);
-      prisma.rfq.update.mockResolvedValue({
+      prisma.rfq.findUniqueOrThrow.mockResolvedValue({
         ...mockRfq,
         status: 'QUOTED',
         quotes: [mockQuote],
       });
 
-      const payload = {
-        rfqId: mockRfq.id,
-        deskAddress: 'G_DESK_999',
-        strikeRate: '1550.2500',
-        premiumPercent: '2.50',
-        deskMarginUsd: '15000.00',
-      };
-
       const result = await service.submitQuote(payload);
 
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.rfq.updateMany).toHaveBeenCalledWith({
+        where: { id: mockRfq.id, status: { in: ['OPEN', 'QUOTED'] } },
+        data: { status: 'QUOTED' },
+      });
       expect(prisma.quote.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: {
@@ -175,12 +199,6 @@ describe('RfqService', () => {
           },
         }),
       );
-      expect(prisma.rfq.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: mockRfq.id },
-          data: { status: 'QUOTED' },
-        }),
-      );
       expect(result.rfq.status).toBe('QUOTED');
       expect(result.quote.status).toBe('PENDING');
       expect(result.quote.strikeRate).toBe('1550.25');
@@ -188,47 +206,94 @@ describe('RfqService', () => {
   });
 
   describe('acceptQuote', () => {
-    it('throws if quote is not found or does not belong to RFQ', async () => {
-      prisma.quote.findUnique.mockResolvedValue(null);
+    const quotedRfq = { ...mockRfq, status: 'QUOTED' };
+    const otherQuote = { ...mockQuote, id: 'quote-uuid-2' };
 
-      await expect(service.acceptQuote('rfq-1', 'quote-1')).rejects.toThrow(
-        'Quote quote-1 not found for RFQ rfq-1',
+    const expectCode = async (promise: Promise<unknown>, code: string) => {
+      const err = await promise.then(
+        () => undefined,
+        (e: unknown) => e,
       );
+      expect(err).toBeInstanceOf(RfqError);
+      expect((err as RfqError).code).toBe(code);
+    };
 
-      prisma.quote.findUnique.mockResolvedValue({ id: 'quote-1', rfqId: 'other-rfq' });
-      await expect(service.acceptQuote('rfq-1', 'quote-1')).rejects.toThrow(
-        'Quote quote-1 not found for RFQ rfq-1',
-      );
+    it('rejects an unidentified caller before touching the database', async () => {
+      await expectCode(service.acceptQuote(mockRfq.id, mockQuote.id, undefined), 'UNAUTHENTICATED');
+      expect(prisma.$transaction).not.toHaveBeenCalled();
     });
 
-    it('transitions quote and RFQ to ACCEPTED', async () => {
-      prisma.quote.findUnique.mockResolvedValue({ id: 'quote-uuid-1', rfqId: mockRfq.id });
-      prisma.quote.update.mockResolvedValue({
-        ...mockQuote,
-        status: 'ACCEPTED',
+    it('throws RFQ_NOT_FOUND for an unknown RFQ', async () => {
+      prisma.rfq.findUnique.mockResolvedValue(null);
+      await expectCode(service.acceptQuote('rfq-x', 'quote-1', 'G_IMPORTER_111'), 'RFQ_NOT_FOUND');
+    });
+
+    it('rejects callers other than the RFQ importer without writing', async () => {
+      prisma.rfq.findUnique.mockResolvedValue(quotedRfq);
+      await expectCode(
+        service.acceptQuote(mockRfq.id, mockQuote.id, 'G_DESK_999'),
+        'NOT_RFQ_OWNER',
+      );
+      expect(prisma.rfq.updateMany).not.toHaveBeenCalled();
+      expect(prisma.quote.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects when the RFQ is no longer QUOTED (already accepted / expired / lost race)', async () => {
+      prisma.rfq.findUnique.mockResolvedValue({ ...mockRfq, status: 'ACCEPTED' });
+      prisma.rfq.updateMany.mockResolvedValue({ count: 0 });
+
+      await expectCode(
+        service.acceptQuote(mockRfq.id, mockQuote.id, 'G_IMPORTER_111'),
+        'RFQ_NOT_ACCEPTABLE',
+      );
+      expect(prisma.rfq.updateMany).toHaveBeenCalledWith({
+        where: { id: mockRfq.id, status: 'QUOTED' },
+        data: { status: 'ACCEPTED' },
       });
-      prisma.rfq.update.mockResolvedValue({
+      expect(prisma.quote.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects a quote that is not PENDING or belongs to another RFQ', async () => {
+      prisma.rfq.findUnique.mockResolvedValue(quotedRfq);
+      prisma.rfq.updateMany.mockResolvedValue({ count: 1 });
+      prisma.quote.updateMany.mockResolvedValue({ count: 0 });
+
+      await expectCode(
+        service.acceptQuote(mockRfq.id, 'quote-of-other-rfq', 'G_IMPORTER_111'),
+        'QUOTE_NOT_ACCEPTABLE',
+      );
+      expect(prisma.quote.updateMany).toHaveBeenCalledWith({
+        where: { id: 'quote-of-other-rfq', rfqId: mockRfq.id, status: 'PENDING' },
+        data: { status: 'ACCEPTED' },
+      });
+      // Thrown inside $transaction, so the RFQ status update is rolled back
+      expect(prisma.quote.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('accepts the quote, rejects the other pending quotes and returns the updated RFQ', async () => {
+      prisma.rfq.findUnique.mockResolvedValue(quotedRfq);
+      prisma.rfq.updateMany.mockResolvedValue({ count: 1 });
+      prisma.quote.updateMany.mockResolvedValue({ count: 1 });
+      prisma.rfq.findUniqueOrThrow.mockResolvedValue({
         ...mockRfq,
         status: 'ACCEPTED',
-        quotes: [{ ...mockQuote, status: 'ACCEPTED' }],
+        quotes: [
+          { ...mockQuote, status: 'ACCEPTED' },
+          { ...otherQuote, status: 'REJECTED' },
+        ],
       });
 
-      const result = await service.acceptQuote(mockRfq.id, 'quote-uuid-1');
+      const result = await service.acceptQuote(mockRfq.id, mockQuote.id, 'G_IMPORTER_111');
 
-      expect(prisma.quote.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: 'quote-uuid-1' },
-          data: { status: 'ACCEPTED' },
-        }),
-      );
-      expect(prisma.rfq.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: mockRfq.id },
-          data: { status: 'ACCEPTED' },
-        }),
-      );
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(prisma.quote.updateMany).toHaveBeenNthCalledWith(2, {
+        where: { rfqId: mockRfq.id, id: { not: mockQuote.id }, status: 'PENDING' },
+        data: { status: 'REJECTED' },
+      });
       expect(result.rfq.status).toBe('ACCEPTED');
+      expect(result.acceptedQuote.id).toBe(mockQuote.id);
       expect(result.acceptedQuote.status).toBe('ACCEPTED');
+      expect(result.rfq.quotes.map((q) => q.status)).toEqual(['ACCEPTED', 'REJECTED']);
     });
   });
 

@@ -1,6 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { RfqGateway } from './rfq.gateway';
-import { RfqService } from './rfq.service';
+import { RfqError, RfqService } from './rfq.service';
 
 describe('RfqGateway', () => {
   let gateway: RfqGateway;
@@ -177,7 +177,7 @@ describe('RfqGateway', () => {
 
   describe('handleAcceptQuote', () => {
     it('scopes contract_matched to the two counterparties without leaking losing quotes', async () => {
-      const mockSocket: any = { id: 'socket-importer' };
+      const mockSocket: any = { id: 'socket-importer', data: { walletAddress: 'G_IMPORTER_1' } };
       const matchResult: any = {
         rfq: {
           id: 'rfq-1',
@@ -203,6 +203,53 @@ describe('RfqGateway', () => {
       expect(deskPayload.rfq.quotes.map((q: any) => q.id)).toEqual(['quote-1']);
       expect(Object.keys(emits).sort()).toEqual(['wallet:G_DESK_1', 'wallet:G_IMPORTER_1']);
       expect(response.status).toBe('SUCCESS');
+    });
+
+    it("passes the socket's bound wallet, not anything from the payload, as the caller", async () => {
+      rfqService.acceptQuote.mockRejectedValue(new RfqError('NOT_RFQ_OWNER', 'nope'));
+      const mockSocket: any = { id: 'socket-x', data: { walletAddress: 'G_DESK_1' } };
+
+      await gateway.handleAcceptQuote(mockSocket, {
+        rfqId: 'rfq-1',
+        quoteId: 'quote-1',
+        importerAddress: 'G_IMPORTER_1',
+      } as any);
+
+      expect(rfqService.acceptQuote).toHaveBeenCalledWith('rfq-1', 'quote-1', 'G_DESK_1');
+    });
+
+    it('returns a coded error ack and emits nothing when acceptance is refused', async () => {
+      rfqService.acceptQuote.mockRejectedValue(
+        new RfqError('RFQ_NOT_ACCEPTABLE', 'RFQ rfq-1 is not open for acceptance'),
+      );
+      const emits = captureRoomEmits();
+
+      const response = await gateway.handleAcceptQuote({ id: 's', data: {} } as any, {
+        rfqId: 'rfq-1',
+        quoteId: 'quote-1',
+      });
+
+      expect(response).toEqual({
+        status: 'ERROR',
+        code: 'RFQ_NOT_ACCEPTABLE',
+        message: 'RFQ rfq-1 is not open for acceptance',
+      });
+      expect(Object.keys(emits)).toHaveLength(0);
+    });
+
+    it('does not echo internal error details to the client', async () => {
+      rfqService.acceptQuote.mockRejectedValue(new Error('connection to db-host:5432 refused'));
+
+      const response = await gateway.handleAcceptQuote({ id: 's', data: {} } as any, {
+        rfqId: 'rfq-1',
+        quoteId: 'quote-1',
+      });
+
+      expect(response).toEqual({
+        status: 'ERROR',
+        code: 'INTERNAL_ERROR',
+        message: 'Internal server error',
+      });
     });
   });
 

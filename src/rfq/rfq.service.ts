@@ -78,6 +78,28 @@ export function toRfqRecord(rfq: RfqWithRelations): RFQRecord {
 /** RFQ states in which desks may still submit quotes. */
 const QUOTABLE_RFQ_STATUSES = ['OPEN', 'QUOTED'];
 
+export type RfqErrorCode =
+  | 'UNAUTHENTICATED'
+  | 'RFQ_NOT_FOUND'
+  | 'NOT_RFQ_OWNER'
+  | 'RFQ_NOT_QUOTABLE'
+  | 'RFQ_NOT_ACCEPTABLE'
+  | 'QUOTE_NOT_ACCEPTABLE';
+
+/**
+ * Expected, client-facing RFQ failure. The gateway returns `code` and `message`
+ * in the error ack; any other error is treated as internal and not echoed.
+ */
+export class RfqError extends Error {
+  constructor(
+    readonly code: RfqErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RfqError';
+  }
+}
+
 @Injectable()
 export class RfqService {
   constructor(private readonly prisma: PrismaService) {}
@@ -109,9 +131,12 @@ export class RfqService {
 
   async submitQuote(payload: QuotePayload): Promise<{ rfq: RFQRecord; quote: QuoteRecord }> {
     const existingRfq = await this.prisma.rfq.findUnique({ where: { id: payload.rfqId } });
-    if (!existingRfq) throw new Error(`RFQ ${payload.rfqId} not found`);
+    if (!existingRfq) throw new RfqError('RFQ_NOT_FOUND', `RFQ ${payload.rfqId} not found`);
     if (!QUOTABLE_RFQ_STATUSES.includes(existingRfq.status)) {
-      throw new Error(`RFQ ${payload.rfqId} is ${existingRfq.status} and no longer accepts quotes`);
+      throw new RfqError(
+        'RFQ_NOT_QUOTABLE',
+        `RFQ ${payload.rfqId} is ${existingRfq.status} and no longer accepts quotes`,
+      );
     }
 
     const desk = await this.upsertUser(payload.deskAddress, 'MARKET_MAKER');
@@ -123,7 +148,7 @@ export class RfqService {
         data: { status: 'QUOTED' },
       });
       if (count !== 1) {
-        throw new Error(`RFQ ${payload.rfqId} no longer accepts quotes`);
+        throw new RfqError('RFQ_NOT_QUOTABLE', `RFQ ${payload.rfqId} no longer accepts quotes`);
       }
 
       const quote = await tx.quote.create({
@@ -157,16 +182,21 @@ export class RfqService {
     quoteId: string,
     callerAddress: string | undefined,
   ): Promise<{ rfq: RFQRecord; acceptedQuote: QuoteRecord }> {
-    if (!callerAddress) throw new Error('Wallet not authenticated');
+    if (!callerAddress) {
+      throw new RfqError('UNAUTHENTICATED', 'Identify your wallet before accepting a quote');
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const existingRfq = await tx.rfq.findUnique({
         where: { id: rfqId },
         include: { importer: true },
       });
-      if (!existingRfq) throw new Error(`RFQ ${rfqId} not found`);
+      if (!existingRfq) throw new RfqError('RFQ_NOT_FOUND', `RFQ ${rfqId} not found`);
       if (existingRfq.importer.walletAddress !== callerAddress) {
-        throw new Error(`Only the RFQ owner can accept quotes for RFQ ${rfqId}`);
+        throw new RfqError(
+          'NOT_RFQ_OWNER',
+          `Only the RFQ owner can accept quotes for RFQ ${rfqId}`,
+        );
       }
 
       const rfqUpdate = await tx.rfq.updateMany({
@@ -174,7 +204,7 @@ export class RfqService {
         data: { status: 'ACCEPTED' },
       });
       if (rfqUpdate.count !== 1) {
-        throw new Error(`RFQ ${rfqId} is not open for acceptance`);
+        throw new RfqError('RFQ_NOT_ACCEPTABLE', `RFQ ${rfqId} is not open for acceptance`);
       }
 
       const quoteUpdate = await tx.quote.updateMany({
@@ -182,7 +212,10 @@ export class RfqService {
         data: { status: 'ACCEPTED' },
       });
       if (quoteUpdate.count !== 1) {
-        throw new Error(`Quote ${quoteId} not found or not pending for RFQ ${rfqId}`);
+        throw new RfqError(
+          'QUOTE_NOT_ACCEPTABLE',
+          `Quote ${quoteId} not found or not pending for RFQ ${rfqId}`,
+        );
       }
 
       await tx.quote.updateMany({
@@ -191,7 +224,8 @@ export class RfqService {
       });
 
       const rfq = await tx.rfq.findUniqueOrThrow({ where: { id: rfqId }, ...rfqWithRelations });
-      const acceptedQuote = rfq.quotes.find((q) => q.id === quoteId)!;
+      const acceptedQuote = rfq.quotes.find((q) => q.id === quoteId);
+      if (!acceptedQuote) throw new Error(`Accepted quote ${quoteId} missing after update`);
 
       return { rfq: toRfqRecord(rfq), acceptedQuote: toQuoteRecord(acceptedQuote) };
     });

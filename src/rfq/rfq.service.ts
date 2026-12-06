@@ -75,6 +75,9 @@ export function toRfqRecord(rfq: RfqWithRelations): RFQRecord {
   };
 }
 
+/** RFQ states in which desks may still submit quotes. */
+const QUOTABLE_RFQ_STATUSES = ['OPEN', 'QUOTED'];
+
 @Injectable()
 export class RfqService {
   constructor(private readonly prisma: PrismaService) {}
@@ -105,57 +108,93 @@ export class RfqService {
   }
 
   async submitQuote(payload: QuotePayload): Promise<{ rfq: RFQRecord; quote: QuoteRecord }> {
-    const existingRfq = await this.prisma.rfq.findUnique({
-      where: { id: payload.rfqId },
-      ...rfqWithRelations,
-    });
+    const existingRfq = await this.prisma.rfq.findUnique({ where: { id: payload.rfqId } });
     if (!existingRfq) throw new Error(`RFQ ${payload.rfqId} not found`);
+    if (!QUOTABLE_RFQ_STATUSES.includes(existingRfq.status)) {
+      throw new Error(`RFQ ${payload.rfqId} is ${existingRfq.status} and no longer accepts quotes`);
+    }
 
     const desk = await this.upsertUser(payload.deskAddress, 'MARKET_MAKER');
 
-    const quote = await this.prisma.quote.create({
-      data: {
-        rfqId: payload.rfqId,
-        deskId: desk.id,
-        strikeRate: new Prisma.Decimal(payload.strikeRate.toString()),
-        premiumPercent: new Prisma.Decimal(payload.premiumPercent.toString()),
-        deskMarginUsd: new Prisma.Decimal(payload.deskMarginUsd.toString()),
-        status: 'PENDING',
-      },
-      ...quoteWithRelations,
-    });
+    return this.prisma.$transaction(async (tx) => {
+      // Conditional update: fails if the RFQ was accepted/expired since the read above.
+      const { count } = await tx.rfq.updateMany({
+        where: { id: payload.rfqId, status: { in: QUOTABLE_RFQ_STATUSES } },
+        data: { status: 'QUOTED' },
+      });
+      if (count !== 1) {
+        throw new Error(`RFQ ${payload.rfqId} no longer accepts quotes`);
+      }
 
-    const rfq = await this.prisma.rfq.update({
-      where: { id: payload.rfqId },
-      data: { status: 'QUOTED' },
-      ...rfqWithRelations,
-    });
+      const quote = await tx.quote.create({
+        data: {
+          rfqId: payload.rfqId,
+          deskId: desk.id,
+          strikeRate: new Prisma.Decimal(payload.strikeRate.toString()),
+          premiumPercent: new Prisma.Decimal(payload.premiumPercent.toString()),
+          deskMarginUsd: new Prisma.Decimal(payload.deskMarginUsd.toString()),
+          status: 'PENDING',
+        },
+        ...quoteWithRelations,
+      });
 
-    return { rfq: toRfqRecord(rfq), quote: toQuoteRecord(quote) };
+      const rfq = await tx.rfq.findUniqueOrThrow({
+        where: { id: payload.rfqId },
+        ...rfqWithRelations,
+      });
+
+      return { rfq: toRfqRecord(rfq), quote: toQuoteRecord(quote) };
+    });
   }
 
+  /**
+   * Accepts one quote on behalf of the RFQ owner. Runs in a single transaction
+   * with conditional updates so an RFQ can only be accepted once, only from the
+   * QUOTED state, and only one quote can win; all other pending quotes are rejected.
+   */
   async acceptQuote(
     rfqId: string,
     quoteId: string,
+    callerAddress: string | undefined,
   ): Promise<{ rfq: RFQRecord; acceptedQuote: QuoteRecord }> {
-    const existingQuote = await this.prisma.quote.findUnique({ where: { id: quoteId } });
-    if (!existingQuote || existingQuote.rfqId !== rfqId) {
-      throw new Error(`Quote ${quoteId} not found for RFQ ${rfqId}`);
-    }
+    if (!callerAddress) throw new Error('Wallet not authenticated');
 
-    const acceptedQuote = await this.prisma.quote.update({
-      where: { id: quoteId },
-      data: { status: 'ACCEPTED' },
-      ...quoteWithRelations,
+    return this.prisma.$transaction(async (tx) => {
+      const existingRfq = await tx.rfq.findUnique({
+        where: { id: rfqId },
+        include: { importer: true },
+      });
+      if (!existingRfq) throw new Error(`RFQ ${rfqId} not found`);
+      if (existingRfq.importer.walletAddress !== callerAddress) {
+        throw new Error(`Only the RFQ owner can accept quotes for RFQ ${rfqId}`);
+      }
+
+      const rfqUpdate = await tx.rfq.updateMany({
+        where: { id: rfqId, status: 'QUOTED' },
+        data: { status: 'ACCEPTED' },
+      });
+      if (rfqUpdate.count !== 1) {
+        throw new Error(`RFQ ${rfqId} is not open for acceptance`);
+      }
+
+      const quoteUpdate = await tx.quote.updateMany({
+        where: { id: quoteId, rfqId, status: 'PENDING' },
+        data: { status: 'ACCEPTED' },
+      });
+      if (quoteUpdate.count !== 1) {
+        throw new Error(`Quote ${quoteId} not found or not pending for RFQ ${rfqId}`);
+      }
+
+      await tx.quote.updateMany({
+        where: { rfqId, id: { not: quoteId }, status: 'PENDING' },
+        data: { status: 'REJECTED' },
+      });
+
+      const rfq = await tx.rfq.findUniqueOrThrow({ where: { id: rfqId }, ...rfqWithRelations });
+      const acceptedQuote = rfq.quotes.find((q) => q.id === quoteId)!;
+
+      return { rfq: toRfqRecord(rfq), acceptedQuote: toQuoteRecord(acceptedQuote) };
     });
-
-    const rfq = await this.prisma.rfq.update({
-      where: { id: rfqId },
-      data: { status: 'ACCEPTED' },
-      ...rfqWithRelations,
-    });
-
-    return { rfq: toRfqRecord(rfq), acceptedQuote: toQuoteRecord(acceptedQuote) };
   }
 
   async getOpenRfqs(): Promise<RFQRecord[]> {

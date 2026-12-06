@@ -161,7 +161,12 @@ export class RfqGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @MessageBody() payload: AcceptQuoteDto,
   ) {
     try {
-      const result = await this.rfqService.acceptQuote(payload.rfqId, payload.quoteId);
+      const callerAddress = client?.data?.walletAddress as string | undefined;
+      const result = await this.rfqService.acceptQuote(
+        payload.rfqId,
+        payload.quoteId,
+        callerAddress,
+      );
 
       const importerAddress = result.rfq.importerAddress;
       const deskAddress = result.acceptedQuote.deskAddress;

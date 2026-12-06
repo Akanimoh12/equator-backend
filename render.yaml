@@ -59,7 +59,7 @@ services:
       - key: NODE_VERSION
         value: "20"
       - key: NEXT_PUBLIC_BACKEND_URL
-        value: https://equator-backend.onrender.com
+        value: https://equator-backend-uwdv.onrender.com
       - key: NEXT_PUBLIC_SOROBAN_RPC_URL
         value: https://soroban-testnet.stellar.org
       - key: NEXT_PUBLIC_STELLAR_NETWORK_PASSPHRASE
